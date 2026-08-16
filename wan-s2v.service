@@ -1,0 +1,26 @@
+# /etc/systemd/system/wan-s2v.service
+# systemd サービス定義 — インスタンス起動時に自動起動し、異常終了時は再起動します。
+#
+# 配置後:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now wan-s2v
+#   journalctl -u wan-s2v -f   # ログ確認
+
+[Unit]
+Description=Wan 2.2 S2V inference server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wan
+WorkingDirectory=/opt/wan-s2v-server
+EnvironmentFile=/opt/wan-s2v-server/.env
+ExecStart=/opt/wan-s2v-server/venv/bin/uvicorn server:app --host 127.0.0.1 --port 8000
+Restart=always
+RestartSec=10
+# モデルロードに時間がかかるため起動タイムアウトを長めに
+TimeoutStartSec=1800
+
+[Install]
+WantedBy=multi-user.target

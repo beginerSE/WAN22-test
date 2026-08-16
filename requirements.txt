@@ -1,0 +1,17 @@
+# Wan 2.2 S2V 自前推論サーバー
+# Python 3.10+ / CUDA 12.x を想定 (Deep Learning VM の pytorch-latest-gpu イメージ推奨)
+
+fastapi>=0.110
+uvicorn[standard]>=0.29
+pydantic>=2.6
+google-cloud-storage>=2.16
+
+# 推論 (DiffSynth-Studio: Wan2.2 S2V 対応版)
+# torch は Deep Learning VM に同梱のものを使うか、CUDA に合わせてインストールしてください
+diffsynth>=1.1.0
+transformers>=4.44
+accelerate>=0.33
+pillow>=10.0
+imageio[ffmpeg]>=2.34
+librosa>=0.10
+soundfile>=0.12
