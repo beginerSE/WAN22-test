@@ -47,10 +47,15 @@ WORK_DIR = Path(os.environ.get("WORK_DIR", "/tmp/wan-s2v"))
 MAX_QUEUE = int(os.environ.get("MAX_QUEUE", "10"))
 JOB_RETENTION_SEC = 6 * 3600  # 完了ジョブのメタデータ保持時間
 
+# 設定不足でもプロセスは起動してポートを開く (Cloud Run は起動失敗だとデプロイ自体が
+# 失敗するため)。設定が揃うまで healthz / ジョブ受付は 503 を返す。
+CONFIG_ERROR: Optional[str] = None
 if not API_TOKEN:
-    raise RuntimeError("API_TOKEN 環境変数を設定してください (アプリ側 WAN_S2V_API_TOKEN と同じ値)")
-if not GCS_BUCKET:
-    raise RuntimeError("GCS_BUCKET 環境変数を設定してください")
+    CONFIG_ERROR = "API_TOKEN が未設定です (アプリ側 WAN_S2V_API_TOKEN と同じ値を設定)"
+elif not GCS_BUCKET:
+    CONFIG_ERROR = "GCS_BUCKET が未設定です"
+if CONFIG_ERROR:
+    logging.getLogger("wan-s2v-server").error("CONFIG ERROR: %s", CONFIG_ERROR)
 
 WORK_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -111,6 +116,8 @@ def decode_data_uri(value: str, *, expect_prefix: str, max_bytes: int) -> tuple[
 
 
 def check_auth(authorization: Optional[str]) -> None:
+    if CONFIG_ERROR:
+        raise HTTPException(503, detail=CONFIG_ERROR)
     if authorization != f"Bearer {API_TOKEN}":
         raise HTTPException(401, detail="unauthorized")
 
@@ -122,6 +129,8 @@ def check_auth(authorization: Optional[str]) -> None:
 
 @app.get("/healthz")
 def healthz():
+    if CONFIG_ERROR:
+        raise HTTPException(503, detail=CONFIG_ERROR)
     if worker_fatal_error:
         raise HTTPException(503, detail=f"worker failed: {worker_fatal_error}")
     if not worker_ready.is_set():
@@ -193,6 +202,11 @@ def upload_to_gcs_signed(local_path: Path) -> str:
 
 def worker_loop() -> None:
     global worker_fatal_error
+
+    if CONFIG_ERROR:
+        # 設定が揃うまでモデルロードはしない (受付も 503 で拒否される)
+        log.warning("worker not started: %s", CONFIG_ERROR)
+        return
 
     # 推論モジュールはワーカー起動時に一度だけロード (モデルを常駐させる)
     try:
