@@ -1,0 +1,26 @@
+# Cloud Build 設定: Irodori-TTS-Server イメージのビルド & プッシュ
+# Cloud Build の標準 Docker builder を使う。BuildKit の有効化は不要。
+# 使い方:
+#   gcloud builds submit --config cloudbuild.yaml \
+#     --substitutions _IMAGE=<image>,_BACKEND=cpu,_PREBAKE_MODEL=true .
+substitutions:
+  _IMAGE: ""
+  _BACKEND: "cpu"
+  _PREBAKE_MODEL: "true"
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -t
+      - ${_IMAGE}
+      - --build-arg
+      - IRODORI_TTS_BACKEND=${_BACKEND}
+      - --build-arg
+      - PREBAKE_MODEL=${_PREBAKE_MODEL}
+      - .
+images:
+  - ${_IMAGE}
+timeout: 3600s
+options:
+  machineType: E2_HIGHCPU_8
+  diskSizeGb: "150"
