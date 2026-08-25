@@ -7,9 +7,11 @@ pydantic>=2.6
 google-cloud-storage>=2.16
 
 # 推論 (DiffSynth-Studio: Wan2.2 S2V 対応版)
-# torch は Deep Learning VM に同梱のものを使うか、CUDA に合わせてインストールしてください
-diffsynth>=1.1.0
-transformers>=4.44
+# API と PyTorch 互換性のドリフトを防ぐため固定する。DiffSynth 2.1.3 は
+# torch.nn.attention.flex_attention を import するため、Dockerfile の CUDA
+# ベースイメージは PyTorch 2.5.1 を使う。transformers は 4.49 に固定する。
+diffsynth==2.1.3
+transformers==4.49.0
 accelerate>=0.33
 pillow>=10.0
 imageio[ffmpeg]>=2.34
