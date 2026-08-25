@@ -126,6 +126,10 @@ def check_auth(authorization: Optional[str]) -> None:
 # エンドポイント
 # ---------------------------------------------------------------------------
 
+@app.get("/test")
+def test2():
+    return {"ok": True, "queue_size": 222}
+
 
 @app.get("/healthz")
 def healthz():
