@@ -1,64 +1,27 @@
-# Irodori-TTS-Server を Cloud Run (CPU / GPU) 向けにビルドする Dockerfile
+# Wan 2.2 S2V 推論サーバー — Cloud Run (GPU: NVIDIA L4) 用
 #
-# 公式サーバー https://github.com/Aratako/Irodori-TTS-Server を
-# ビルド時に clone し、指定された PyTorch バックエンドで構築します。
-# Cloud Run の GPU 環境では NVIDIA ドライバがホスト側から提供されるため、
-# CUDA ランタイムは PyTorch の cu128 wheel に同梱のもので動作します。
-#
-# ビルド引数:
-#   IRODORI_TTS_BACKEND : cpu (既定) / cu128
-#   IRODORI_SERVER_REF  : clone する git ref (既定: main)
-#   PREBAKE_MODEL       : "true" にするとモデルをイメージに焼き込み、
-#                         コールドスタート時の HuggingFace ダウンロードを回避
-#                         (イメージサイズは数GB増加)
+# モデル重み (~30GB) はイメージに含めず、GCS ボリュームマウント (/models) から読みます。
+# README-cloudrun.md の手順に従ってデプロイしてください。
 
-FROM python:3.10-slim
+FROM pytorch/pytorch:2.4.1-cuda12.4-cudnn9-runtime
 
-ARG IRODORI_TTS_BACKEND=cpu
-ARG IRODORI_SERVER_REF=main
-ARG PREBAKE_MODEL=false
-
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    DEBIAN_FRONTEND=noninteractive \
-    UV_LINK_MODE=copy \
-    UV_PROJECT_ENVIRONMENT=/app/.venv \
-    HF_HOME=/models/hf-cache
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        build-essential \
-        ca-certificates \
-        ffmpeg \
-        git \
-        libsndfile1 \
-    && rm -rf /var/lib/apt/lists/*
+COPY requirements.txt .
+# torch はベースイメージ同梱のものを使う (requirements に torch は含めない)
+RUN pip install --no-cache-dir -r requirements.txt
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+COPY server.py inference.py ./
 
-# 公式サーバーを clone(ref固定可)
-RUN git clone --depth 1 --branch "${IRODORI_SERVER_REF}" \
-    https://github.com/Aratako/Irodori-TTS-Server.git /app
+# Cloud Run 環境向けデフォルト (デプロイ時の環境変数で上書き可)
+ENV WORK_DIR=/tmp/wan-s2v \
+    MODEL_DIR=/models/Wan2.2-S2V-14B \
+    OFFLOAD=1 \
+    FP8=1 \
+    PYTHONUNBUFFERED=1
 
-# Cloud Build の標準 Docker builder と互換な、ロックファイルに従う依存関係インストール。
-# BuildKit 専用の cache mount は使用しない。
-RUN uv sync --locked --no-dev --no-editable --extra "${IRODORI_TTS_BACKEND}"
-
-# オプション: モデルをイメージに焼き込む(コールドスタート高速化)
-RUN if [ "${PREBAKE_MODEL}" = "true" ]; then \
-      /app/.venv/bin/python -c "from huggingface_hub import snapshot_download; \
-snapshot_download('Aratako/Irodori-TTS-v4-Small'); \
-snapshot_download('Aratako/Semantic-DACVAE-Japanese-32dim')"; \
-    fi
-
-# 非rootユーザーで実行(セキュリティ対策)
-RUN useradd --create-home --uid 1000 irodori \
-    && mkdir -p /models/hf-cache /tmp/irodori \
-    && chown -R irodori:irodori /app /models /tmp/irodori
-USER irodori
-
-# Cloud Run は PORT 環境変数を注入する。IRODORI_PORT にマッピングして起動。
-EXPOSE 8088
-CMD ["/bin/sh", "-c", "IRODORI_PORT=${PORT:-8088} exec /app/.venv/bin/python -m irodori_openai_tts"]
+# Cloud Run は $PORT を注入する
+CMD exec uvicorn server:app --host 0.0.0.0 --port ${PORT:-8080}

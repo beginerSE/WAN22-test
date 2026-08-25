@@ -1,146 +1,193 @@
-# Irodori-TTS API Server (デプロイガイド)
+# Wan 2.2 S2V 自前推論サーバー (GCP セットアップ手順)
 
-ReelAnimeAI用のIrodori-TTS音声合成APIサーバーの設定ガイドです。
-Irodori-TTSはFlow Matchingベースの日本語TTSモデルです。
+ReelVoices の Wan S2V（アバター口パク動画）を fal.ai を使わずに自前 GPU サーバーで生成するための一式です。
+アプリ側の API 契約は [`docs/wan-s2v-self-hosted-api.md`](../docs/wan-s2v-self-hosted-api.md) を参照してください。
 
-- 本体モデル: https://github.com/Aratako/Irodori-TTS
-- OpenAI互換APIサーバー: https://github.com/Aratako/Irodori-TTS-Server
+## 構成ファイル
 
-このアプリは、Irodori-TTS-Serverが公開する OpenAI 互換エンドポイント
-`POST /v1/audio/speech` を呼び出します。サーバー自体のコードはこのリポジトリには
-含めず、上記の公式サーバーをそのままデプロイして利用します。
+| ファイル | 役割 |
+|---|---|
+| `server.py` | FastAPI サーバー（`POST /v1/jobs` / `GET /v1/jobs/{id}` / `GET /healthz`） |
+| `inference.py` | Wan2.2-S2V-14B 推論エンジン（DiffSynth-Studio 使用、常駐ロード） |
+| `requirements.txt` | Python 依存 |
+| `setup.sh` | インスタンス上で実行するセットアップスクリプト |
+| `wan-s2v.service` | systemd サービス定義（自動起動・自動再起動） |
+| `Caddyfile` | HTTPS リバースプロキシ設定（Let's Encrypt 自動） |
+| `.env.example` | サーバー側環境変数のテンプレート |
 
-## 1. サーバーのデプロイ
+## 必要なもの
 
-公式の `Irodori-TTS-Server` を Cloud Run にデプロイします。
-既定はGPUクォータが不要なCPU版で、必要に応じてGPU版へ切り替えられます。
+- GCP プロジェクト（課金有効）
+- GPU クォータ（コンソール → IAM と管理 → 割り当て → 「GPUs (all regions)」を 1 以上に申請）
+- GCS バケット（生成動画の受け渡し用）
+- （HTTPS 化する場合）ドメイン 1 つ
 
-**Google Cloud Run (CPU / GPU) へのデプロイは、このディレクトリに一式を用意しています:**
+### GPU の選び方
 
-- `DEPLOY.md` — 手順書（前提・コマンド・動作確認・コスト・トラブルシュート）
-- `deploy.sh` — API有効化 → ビルド → デプロイまでの一括スクリプト
-- `Dockerfile` / `cloudbuild.yaml` — 公式サーバーをCPUまたはCUDA構成でビルドする設定
+| GPU | マシンタイプ | VRAM | 設定 | 料金目安 |
+|---|---|---|---|---|
+| A100 80GB | `a2-ultragpu-1g` | 80GB | そのまま動作 | 約 $5/h（Spot $1.5〜2/h） |
+| L4 | `g2-standard-8` | 24GB | `OFFLOAD=1 FP8=1` 必須・低速 | 約 $0.7/h（Spot $0.2〜0.3/h） |
 
-既定のCPU構成:
-- CPU 8
-- メモリ 32GiB
-- 同時合成 1
+まず Spot の L4 で動作確認 → 品質・速度を見て A100 に上げるのがおすすめです。
 
-GPU版へ切り替える場合の推奨GPUは NVIDIA L4 (24GB VRAM) 以上です。
+## 1. GCS バケットの作成
 
-起動するとOpenAI互換の音声合成エンドポイントが利用可能になります:
-
-```
-POST /v1/audio/speech
-Content-Type: application/json
-
-{
-  "model": "irodori-tts",
-  "input": "読み上げたいテキスト",
-  "voice": "<voices/ に配置した音声名>",
-  "response_format": "wav",
-  "speed": 1.0
-}
+```bash
+gcloud storage buckets create gs://YOUR_BUCKET \
+  --location=asia-northeast1 --uniform-bucket-level-access
 ```
 
-レスポンスは音声バイナリ（WAV）です。
+## 2. GCE インスタンス作成
 
-## 2. カスタム音声（Voice ID）の追加
+```bash
+gcloud compute instances create wan-s2v-server \
+  --zone=asia-northeast1-a \
+  --machine-type=g2-standard-8 \
+  --accelerator=type=nvidia-l4,count=1 \
+  --image-family=pytorch-latest-gpu \
+  --image-project=deeplearning-platform-release \
+  --boot-disk-size=200GB \
+  --provisioning-model=SPOT \
+  --instance-termination-action=STOP \
+  --maintenance-policy=TERMINATE \
+  --scopes=cloud-platform
+```
 
-Irodori-TTS-Serverの `voices/` ディレクトリに参照音声ファイルを配置すると、
-その名前を `voice` フィールド（このアプリの「Irodori Voice ID」）として指定できます。
-管理画面の話者作成/編集フォームで TTS Provider を `Irodori-TTS` にすると
-「Irodori Voice ID」入力欄が表示されます。
+- `pytorch-latest-gpu`（Deep Learning VM）なら CUDA/ドライバ/PyTorch 導入済み
+- `--scopes=cloud-platform` が必要です。署名付き URL の発行は IAM Credentials API (SignBlob) を
+  経由するため、`storage-rw` のような限定スコープだとアップロードは成功しても**署名に失敗**します。
+  実際のアクセス権はスコープではなく下記の IAM 設定で絞ります
+- Spot は突然停止されます。常時稼働が必要なら `--provisioning-model=SPOT` の行を外してください
 
-### 専用ページでの参照音声アップロード（ボイスクローン）
+初回 SSH 時に「NVIDIA ドライバをインストールしますか?」と聞かれたら `y` を入力。
 
-専用ページ `/irodori-tts` では Voice ID の入力欄の代わりに、参照音声ファイルを
-直接アップロードしてボイスクローンができます。
+### 署名付き URL の権限
 
-- ユーザーが選んだ音声ファイルはブラウザ側で base64 データURLとして読み込まれ、
-  `irodoriReferenceAudio`（+ `irodoriReferenceFilename`）として送信されます。
-- サーバーは参照音声がある場合、Irodori-TTS-Server の
-  `POST /v1/audio/voices`（multipart: `file` + 自動生成した `voice_id=ref_{userId}_{ts}`）
-  にアップロードし、返ってきた voice id を `/v1/audio/speech` の `voice` に指定します。
-- 合成後は `finally` ブロックで一時 voice を `DELETE /v1/audio/voices/{id}` で
-  ベストエフォート削除します（サーバーの `voices/` を汚さないステートレス方式）。
-- 元ファイルの MIME / 拡張子はデータURLから引き継がれます。空ファイルや 25MB 超の
-  参照音声は 400 エラーで拒否されます。
-- 推奨: 単一話者・低ノイズ・10〜30秒程度の WAV。未指定ならサーバー既定の音声が使われます。
-- 管理画面の話者・ボイスエディタ・動画エディタは従来通り `Irodori Voice ID` を使用します
-  （参照音声がある場合は参照音声が優先されます）。
+デフォルトのサービスアカウントは署名鍵を持たないため、どちらかを行います:
 
-## 3. 環境変数の設定
+**方法 A（推奨）: IAM SignBlob を使う**
+インスタンスのサービスアカウントに、自分自身への `roles/iam.serviceAccountTokenCreator` と、
+バケットへの書き込み権限を付与します（スコープが `cloud-platform` であることが前提）:
 
-ReelAnimeAI側（このアプリ）で以下の環境変数を設定してください:
+```bash
+SA=$(gcloud compute instances describe wan-s2v-server --zone=asia-northeast1-a \
+  --format='value(serviceAccounts[0].email)')
+# 自分自身の署名 (SignBlob) を許可
+gcloud iam service-accounts add-iam-policy-binding "$SA" \
+  --member="serviceAccount:$SA" --role="roles/iam.serviceAccountTokenCreator"
+# バケットへのオブジェクト書き込みを許可
+gcloud storage buckets add-iam-policy-binding gs://YOUR_BUCKET \
+  --member="serviceAccount:$SA" --role="roles/storage.objectAdmin"
+```
 
-| 変数名 | 必須 | 説明 |
-|--------|------|------|
-| `IRODORI_TTS_API_URL` | 任意 | デプロイしたIrodori-TTS-ServerのベースURL（例: `https://irodori-tts-xxxx.run.app`）。未設定や503時はHuggingFaceにフォールバック |
-| `IRODORI_TTS_API_KEY` | 任意 | サーバー側でBearer認証を有効にしている場合のAPIキー |
-| `HF_TOKEN`（または `HUGGINGFACE_TOKEN`） | 任意 | HuggingFaceフォールバック時のトークン（ZeroGPUのquota緩和用） |
-| `IRODORI_HF_SPACE` | 任意 | フォールバック先Spaceの上書き（既定: `Aratako/Irodori-TTS-500M-v3-Demo`） |
+設定後、**必ず一度スモークテスト**をしてください（インスタンス上で）:
 
-### HuggingFaceフォールバック
+```bash
+cd /opt/wan-s2v-server && sudo -u wan ./venv/bin/python - <<'EOF'
+import os
+from google.cloud import storage
+b = storage.Client().bucket(os.environ.get("GCS_BUCKET") or open(".env").read().split("GCS_BUCKET=")[1].splitlines()[0])
+blob = b.blob("wan-s2v/smoke-test.txt")
+blob.upload_from_string("ok")
+print("signed url:", blob.generate_signed_url(version="v4", expiration=3600)[:80], "...")
+EOF
+```
 
-セルフホストのIrodori-TTS-Serverが **503を返した場合**（音声参照のアップロード時／
-`/v1/audio/speech` 呼び出し時のいずれも）、サーバーに到達できない場合、または
-`IRODORI_TTS_API_URL` が未設定の場合、合成リクエストは自動的に公開HuggingFace Space
-`Aratako/Irodori-TTS-500M-v3-Demo`（`@gradio/client` 経由）にフォールバックします。
-503以外のHTTPエラーは従来どおり500を返します（フォールバックしません）。
+**方法 B: サービスアカウント鍵 JSON を配置**し、`.env` に
+`GOOGLE_APPLICATION_CREDENTIALS=/opt/wan-s2v-server/sa-key.json` を追加。
 
-- 対応パラメーター: num_steps / cfg_formulation / cfg_text_scale / cfg_speaker_scale /
-  cfg_min_t / cfg_max_t / 参照音声（voice cloning）
-- Space側で未対応のため無視されるパラメーター: cfg_caption_scale, t_schedule_mode,
-  sway_coeff, lora_adapter, instructions, response_format, chunk_min_chars, speed
-- SpaceはZeroGPU（順番待ち・低速）のため、あくまで最終手段です。
+## 3. サーバーのセットアップ
 
-## 4. 動作確認
+ローカル（またはこのリポジトリのシェル）から一式を転送して実行:
 
-1. `IRODORI_TTS_API_URL` を設定してアプリを再起動
-2. 管理画面 → 話者管理 で TTS Provider に `Irodori-TTS` を選び、
-   `Irodori Voice ID` にサーバーへ配置した音声名を入力して話者を作成
-3. ボイスエディタ/動画エディタでその話者を選び、音声生成を実行
+```bash
+gcloud compute scp --recurse wan-s2v-server/ wan-s2v-server:~/ --zone=asia-northeast1-a
+gcloud compute ssh wan-s2v-server --zone=asia-northeast1-a
+# --- 以下インスタンス上 ---
+sudo mkdir -p /opt/wan-s2v-server && sudo cp -r ~/wan-s2v-server/* /opt/wan-s2v-server/
+cd /opt/wan-s2v-server
+sudo bash setup.sh
+sudo nano .env        # API_TOKEN(長いランダム文字列) と GCS_BUCKET を設定
+sudo systemctl enable --now wan-s2v
+journalctl -u wan-s2v -f   # 初回はモデル DL+ロードで 10〜30 分
+```
 
-## 5. 詳細パラメーターの指定
+`API_TOKEN` の生成例: `openssl rand -hex 32`
 
-専用ページ `/irodori-tts` の「詳細設定（全パラメーター）」を開くと、Irodori-TTS-Serverが
-受け付ける全パラメーターを指定できます。空欄の項目はサーバー側の既定値が使われます。
+動作確認:
 
-| パラメーター | 説明 |
-|--------------|------|
-| `response_format` | 出力フォーマット（wav / mp3 / opus / flac / aac） |
-| `num_steps` | Flow Matching のステップ数（1〜120 程度、多いほど高品質・低速） |
-| `cfg_text_scale` | テキスト条件のCFG強度 |
-| `cfg_speaker_scale` | 参照話者条件のCFG強度 |
-| `cfg_caption_scale` | キャプション/スタイル条件のCFG強度（VoiceDesign用） |
-| `cfg_formulation` | CFG方式（independent / joint / alternating） |
-| `cfg_min_t` / `cfg_max_t` | CFGが有効になるタイムステップ範囲 |
-| `t_schedule_mode` | タイムステップスケジュール（linear / sway） |
-| `sway_coeff` | Swayサンプリングの係数（例: -1.0） |
-| `chunk_min_chars` | 長文分割時のチャンク最小文字数 |
-| `lora_adapter` | 動的に読み込むLoRAアダプター（none / base / アダプター名） |
-| `instructions` | VoiceDesign用のスタイル指示（キャプション） |
+```bash
+curl http://127.0.0.1:8000/healthz
+# → {"ok":true,"queue_size":0}
+```
 
-これらはフロントエンドから `irodoriParams` オブジェクトとして送信され、サーバー側で
-許可リストに従って `/v1/audio/speech` のリクエストボディへマージされます（未指定の項目は送信しません）。
+## 4. HTTPS 化（Caddy、推奨）
 
-各パラメーターの既定値は Irodori-TTS モデルリポジトリ（https://github.com/Aratako/Irodori-TTS）に
-準拠しています（`num_steps`=40 [1〜120]、`cfg_text_scale`=3.0、`cfg_speaker_scale`=5.0、
-`cfg_caption_scale`=4.0 [各 0〜10]、`cfg_min_t`=0.5、`cfg_max_t`=1.0、`sway_coeff`=-1.0 [-1〜1.5]）。
+Bearer トークンが平文で流れるため、必ず HTTPS で公開してください。
 
-## 6. 感情表現の絵文字（Emoji Style Control）
+1. ドメインの A レコードをインスタンスの外部 IP に向ける
+2. ファイアウォールで 80/443 を開放:
 
-Irodori-TTS は入力テキスト中の絵文字で声の表現（感情・非言語表現）を制御できます。
-専用ページ `/irodori-tts` の「感情表現の絵文字サンプル」を開くと、モデルリポジトリの
-`gradio_emoji_palette.py` に準拠した 45 種類の絵文字（囁き・吐息・笑い・泣き声・怒り など）を
-ボタンで挿入できます。絵文字はテキストのカーソル位置に挿入され、そのまま `text` として
-`/v1/audio/speech` に送られます（専用のAPIパラメーターは不要）。
+```bash
+gcloud compute firewall-rules create allow-wan-https \
+  --allow=tcp:80,tcp:443 --target-tags=wan-s2v \
+  && gcloud compute instances add-tags wan-s2v-server \
+       --tags=wan-s2v --zone=asia-northeast1-a
+```
 
-## 補足
+3. インスタンス上で Caddy をインストールし、`Caddyfile` のドメインを書き換えて配置:
 
-- 速度(`speed`)は 0.25〜4.0 の範囲でサーバーへ送信されます。
-- `response_format` に応じて、フロントエンドへ返すデータURLのMIMEタイプが切り替わります
-  （wav→audio/wav, mp3→audio/mpeg, opus→audio/ogg, flac→audio/flac, aac→audio/aac）。
-- 詳細パラメーターを指定しない場合、合成結果はqwen3プロバイダーと同じく
-  `{ audio: "data:audio/wav;base64,..." }` 形式でフロントエンドへ返されます。
+```bash
+sudo apt install -y debian-keyring debian-archive-keyring apt-transport-https curl
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | sudo tee /etc/apt/sources.list.d/caddy-stable.list
+sudo apt update && sudo apt install -y caddy
+sudo cp /opt/wan-s2v-server/Caddyfile /etc/caddy/Caddyfile   # ドメインを自分のものに編集
+sudo systemctl reload caddy
+```
+
+## 5. ReelVoices（Replit）側の設定
+
+Replit のシークレットに以下を追加すると、Wan S2V が自動でこのサーバーを使うようになります
+（優先順: HF Space → 自前サーバー → fal）:
+
+- `WAN_S2V_API_URL` = `https://wan.example.com`（末尾スラッシュなし）
+- `WAN_S2V_API_TOKEN` = サーバー側 `.env` の `API_TOKEN` と同じ値
+
+## 動作テスト（手動）
+
+```bash
+TOKEN=your-api-token
+BASE=https://wan.example.com
+
+# 小さな画像と MP3 を base64 化して投入
+IMG="data:image/png;base64,$(base64 -w0 test.png)"
+AUD="data:audio/mpeg;base64,$(base64 -w0 test.mp3)"
+JOB=$(curl -s -X POST "$BASE/v1/jobs" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d "{\"image\":\"$IMG\",\"audio\":\"$AUD\",\"prompt\":\"A person talking naturally\",\"resolution\":\"480p\",\"num_frames\":80}" \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["job_id"])')
+
+# ポーリング
+watch -n 10 "curl -s '$BASE/v1/jobs/$JOB' -H 'Authorization: Bearer $TOKEN'"
+```
+
+## 運用のコツ
+
+- **コスト削減**: 使わないときは停止。`gcloud compute instances stop wan-s2v-server --zone=...`
+  停止中はアプリが自動で fal（または HF Space）にフォールバックするのでサービスは止まりません。
+- **夜間自動停止**: Cloud Scheduler + インスタンススケジュールで自動 start/stop 可能。
+- **Spot 停止対策**: 停止されたら手動 or スケジュールで再起動。処理中だったジョブはサーバー再起動で
+  消えますが、アプリ側はポーリングの 404 で失敗と判定しストーンを自動返還します。
+- **ジョブが `processing` のまま長時間止まる場合**: `journalctl -u wan-s2v -f` で GPU OOM を確認。
+  L4 なら `.env` に `OFFLOAD=1` `FP8=1` `NUM_STEPS=30` を設定して再起動。
+
+## トラブルシューティング
+
+| 症状 | 原因と対処 |
+|---|---|
+| `401` が返る | `WAN_S2V_API_TOKEN` と `.env` の `API_TOKEN` の不一致 |
+| モデルロードで OOM | `OFFLOAD=1` `FP8=1` を設定 / A100 に変更 |
+| `video_url` がダウンロードできない | 署名付き URL の権限不足 → 上記「署名付き URL の権限」 |
+| DiffSynth の API エラー | バージョン差異。`inference.py` 冒頭のコメントと DiffSynth-Studio の examples/wanvideo を参照して調整 |

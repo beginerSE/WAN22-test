@@ -1,0 +1,8 @@
+README.md
+README-cloudrun.md
+Caddyfile
+wan-s2v.service
+setup.sh
+.env
+.env.example
+__pycache__/
