@@ -7,7 +7,7 @@ ReelVoices の Wan S2V（アバター口パク動画）を fal.ai を使わず�
 
 | ファイル | 役割 |
 |---|---|
-| `server.py` | FastAPI サーバー（`POST /v1/jobs` / `GET /v1/jobs/{id}` / `GET /healthz`） |
+| `server.py` | FastAPI サーバー（`POST /v1/jobs` / `GET /v1/jobs/{id}` / `GET /readyz`） |
 | `inference.py` | Wan2.2-S2V-14B 推論エンジン（DiffSynth-Studio 使用、常駐ロード） |
 | `requirements.txt` | Python 依存 |
 | `setup.sh` | インスタンス上で実行するセットアップスクリプト |
@@ -26,8 +26,8 @@ ReelVoices の Wan S2V（アバター口パク動画）を fal.ai を使わず�
 
 | GPU | マシンタイプ | VRAM | 設定 | 料金目安 |
 |---|---|---|---|---|
-| A100 80GB | `a2-ultragpu-1g` | 80GB | そのまま動作 | 約 $5/h（Spot $1.5〜2/h） |
-| L4 | `g2-standard-8` | 24GB | `OFFLOAD=1 FP8=1` 必須・低速 | 約 $0.7/h（Spot $0.2〜0.3/h） |
+| A100 80GB | `a2-ultragpu-1g` | 80GB | `VRAM_MODE=none`（Cloud Run用コードはL4限定） | 約 $5/h（Spot $1.5〜2/h） |
+| L4 | `g2-standard-8` | 24GB | `VRAM_MODE=cpu_fp8`、RAM 32GiB以上 | 約 $0.7/h（Spot $0.2〜0.3/h） |
 
 まず Spot の L4 で動作確認 → 品質・速度を見て A100 に上げるのがおすすめです。
 
@@ -118,7 +118,7 @@ journalctl -u wan-s2v -f   # 初回はモデル DL+ロードで 10〜30 分
 動作確認:
 
 ```bash
-curl http://127.0.0.1:8000/healthz
+curl http://127.0.0.1:8000/readyz
 # → {"ok":true,"queue_size":0}
 ```
 
@@ -180,14 +180,20 @@ watch -n 10 "curl -s '$BASE/v1/jobs/$JOB' -H 'Authorization: Bearer $TOKEN'"
 - **夜間自動停止**: Cloud Scheduler + インスタンススケジュールで自動 start/stop 可能。
 - **Spot 停止対策**: 停止されたら手動 or スケジュールで再起動。処理中だったジョブはサーバー再起動で
   消えますが、アプリ側はポーリングの 404 で失敗と判定しストーンを自動返還します。
-- **ジョブが `processing` のまま長時間止まる場合**: `journalctl -u wan-s2v -f` で GPU OOM を確認。
-  L4 なら `.env` に `OFFLOAD=1` `FP8=1` `NUM_STEPS=30` を設定して再起動。
+- **ジョブが `processing` のまま長時間止まる場合**: `journalctl -u wan-s2v -f` で工程とOOMを確認。
+  L4は`.env`に`VRAM_MODE=cpu_fp8`、`VRAM_PREPARE_THRESHOLD_GIB=6`を設定します。
+  RAMが32GiBの場合は`convert_dit_to_raw_fp8.py --model-dir /opt/models/Wan2.2-S2V-14B`を
+  一度実行し、`CPU_FP8_REQUIRE_PRECONVERTED=1`と
+  `WAN_DIT_PATTERN=raw-fp8/diffusion_pytorch_model*.safetensors`も設定します。
+- `VRAM_MODE=disk`はモデルとoffloadキャッシュを高速ローカルSSDに置ける場合だけ使用できます。
+  GCS FUSEやネットワークディスクをoffload先にしないでください。
 
 ## トラブルシューティング
 
 | 症状 | 原因と対処 |
 |---|---|
 | `401` が返る | `WAN_S2V_API_TOKEN` と `.env` の `API_TOKEN` の不一致 |
-| モデルロードで OOM | `OFFLOAD=1` `FP8=1` を設定 / A100 に変更 |
+| モデルロードでhost RAM OOM・停止 | RAMを32GiB以上にし、L4ではDiTを事前変換済みraw FP8にする / A100構成に変更 |
+| 推論中にCUDA OOM | まず480pにし、`VRAM_PREPARE_THRESHOLD_GIB`を下げてactivation領域を増やす |
 | `video_url` がダウンロードできない | 署名付き URL の権限不足 → 上記「署名付き URL の権限」 |
 | DiffSynth の API エラー | バージョン差異。`inference.py` 冒頭のコメントと DiffSynth-Studio の examples/wanvideo を参照して調整 |

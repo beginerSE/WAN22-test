@@ -7,7 +7,7 @@ wan.example.com {
 	reverse_proxy 127.0.0.1:8000
 
 	# 生成に時間がかかるためタイムアウトを緩めに (ジョブ投入/ポーリングは即応答なので通常は不要だが保険)
-	@api path /v1/* /healthz
+@api path /v1/* /readyz
 	handle @api {
 		reverse_proxy 127.0.0.1:8000
 	}

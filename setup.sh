@@ -60,7 +60,7 @@ cat <<'EOS'
 2. サービス起動:        sudo systemctl enable --now wan-s2v
 3. ログ確認:            journalctl -u wan-s2v -f
    (初回はモデルダウンロード + ロードで 10〜30 分かかります)
-4. 動作確認:            curl http://127.0.0.1:8000/healthz
+4. 動作確認:            curl http://127.0.0.1:8000/readyz
 
 HTTPS 公開 (推奨) は README.md の「HTTPS 化 (Caddy)」を参照してください。
 EOS

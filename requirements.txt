@@ -1,19 +1,21 @@
 # Wan 2.2 S2V 自前推論サーバー
 # Python 3.10+ / CUDA 12.x を想定 (Deep Learning VM の pytorch-latest-gpu イメージ推奨)
 
-fastapi>=0.110
-uvicorn[standard]>=0.29
-pydantic>=2.6
-google-cloud-storage>=2.16
+fastapi==0.116.1
+uvicorn[standard]==0.35.0
+pydantic==2.11.7
+google-cloud-storage==3.3.0
 
 # 推論 (DiffSynth-Studio: Wan2.2 S2V 対応版)
-# API と PyTorch 互換性のドリフトを防ぐため固定する。DiffSynth 2.1.3 は
-# torch.nn.attention.flex_attention を import するため、Dockerfile の CUDA
-# ベースイメージは PyTorch 2.5.1 を使う。transformers は 4.49 に固定する。
-diffsynth==2.1.3
+# DockerベースのCUDA 12.4版を維持し、DiffSynthに将来版へ更新させない。
+torch==2.5.1
+torchvision==0.20.1
+# WanModel_S2VはDiffSynth 2.xのfrom_pretrained APIでロードする。
+diffsynth==2.1.5
+# DiffSynth 2.1.5のWan S2Vサンプルと同じTransformers版に固定する。
 transformers==4.49.0
-accelerate>=0.33
-pillow>=10.0
-imageio[ffmpeg]>=2.34
-librosa>=0.10
-soundfile>=0.12
+accelerate==1.10.1
+pillow==11.3.0
+imageio[ffmpeg]==2.37.0
+librosa==0.11.0
+soundfile==0.13.1
